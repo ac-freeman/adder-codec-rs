@@ -1,17 +1,15 @@
-use crate::codec::compressed::fenwick::facade::FacadeModel;
+use crate::codec::compressed::fenwick::facade::{EventReader, EventWriter, Field};
 use crate::codec::compressed::source_model::cabac_contexts::{
-    Contexts, BITSHIFT_ENCODE_FULL, D_RESIDUAL_OFFSET,
+    BITSHIFT_ENCODE_FULL, D_RESIDUAL_OFFSET,
 };
 use crate::codec::compressed::source_model::event_structure::BLOCK_SIZE;
 use crate::codec::compressed::source_model::{ComponentCompression, HandleEvent};
 use crate::codec::compressed::{DResidual, TResidual, DRESIDUAL_NO_EVENT, DRESIDUAL_SKIP_CUBE};
 use crate::codec::CodecError;
 use crate::{AbsoluteT, Coord, DeltaT, Event, EventCoordless, PixelAddress, D, D_EMPTY};
-use arithmetic_coding::{Decoder, Encoder};
-use bitstream_io::{BigEndian, BitReader, BitWriter};
+
 use std::cmp::{max, min};
 use std::collections::VecDeque;
-use std::io::Cursor;
 use std::mem::size_of;
 
 type Pixel = Vec<EventCoordless>;
@@ -318,17 +316,12 @@ mod build_tests {
 impl ComponentCompression for EventCube {
     fn compress_intra(
         &mut self,
-        encoder: &mut Encoder<'_, FacadeModel, BitWriter<Vec<u8>, BigEndian>>,
-        contexts: &Contexts,
+        encoder: &mut EventWriter<'_>,
         _: Option<u8>,
     ) -> Result<(), CodecError> {
         if self.skip_cube {
-            // If we're skipping this cube, just encode a NO_EVENT symbol
             let tmp = (DRESIDUAL_SKIP_CUBE + D_RESIDUAL_OFFSET) as usize;
-            encoder.encode(Some(&tmp)).unwrap();
-            // for byte in (DRESIDUAL_SKIP_CUBE).to_be_bytes().iter() {
-            //     encoder.encode(Some(&(*byte as usize)), stream).unwrap();
-            // }
+            encoder.write(Field::Decimation, [tmp])?;
             return Ok(()); // We're done
         }
 
@@ -337,8 +330,8 @@ impl ComponentCompression for EventCube {
 
         // Intra-code the first event (if present) for each pixel in row-major order
         for c in 0..self.num_channels {
-            self.raw_event_lists[c].iter_mut().for_each(|row| {
-                row.iter_mut().for_each(|pixel| {
+            for row in &mut self.raw_event_lists[c] {
+                for pixel in row {
                     if !pixel.is_empty() {
                         let event = pixel.first_mut().unwrap();
 
@@ -347,17 +340,11 @@ impl ComponentCompression for EventCube {
                             // Write the D residual (relative to the start_d for the first event)
 
                             let tmp = (d_residual + D_RESIDUAL_OFFSET) as usize;
-                            encoder.encode(Some(&tmp)).unwrap();
-                            //     for byte in d_residual.to_be_bytes().iter() {
-                            //     encoder.encode(Some(&(*byte as usize)), stream).unwrap();
-                            // }
+                            encoder.write(Field::Decimation, [tmp])?;
                         } else {
                             // Write the first event's D directly
                             let tmp = (event.d as DResidual + D_RESIDUAL_OFFSET) as usize;
-                            encoder.encode(Some(&tmp)).unwrap();
-                            // for byte in (event.d as DResidual).to_be_bytes().iter() {
-                            //     encoder.encode(Some(&(*byte as usize)), stream).unwrap();
-                            // }
+                            encoder.write(Field::Decimation, [tmp])?;
 
                             // Create the init event with t being the start_t of the cube
                             init_event = Some(EventCoordless {
@@ -370,8 +357,8 @@ impl ComponentCompression for EventCube {
                             // Don't do any special prediction here (yet). Just predict the same t as previously found.
                             let t_residual_i64 = event.t as i64 - init.t as i64;
                             let (bitshift_amt, t_residual) =
-                                contexts.residual_to_bitshift(t_residual_i64);
-                            // contexts.residual_to_bitshift2(
+                                encoder.contexts.residual_to_bitshift(t_residual_i64);
+                            // encoder.contexts.residual_to_bitshift2(
                             //     init.t as i64,
                             //     t_residual_i64,
                             //     event,
@@ -379,20 +366,21 @@ impl ComponentCompression for EventCube {
                             //     self.dt_ref
                             // );
 
-                            for byte in bitshift_amt.to_be_bytes().iter() {
-                                encoder.encode(Some(&(*byte as usize))).unwrap();
-                            }
+                            encoder
+                                .write(Field::Shift, bitshift_amt.to_be_bytes().map(usize::from))?;
 
                             if bitshift_amt == BITSHIFT_ENCODE_FULL {
-                                for byte in t_residual.to_be_bytes().iter() {
-                                    encoder.encode(Some(&(*byte as usize))).unwrap();
-                                }
+                                encoder.write(
+                                    Field::Time,
+                                    t_residual.to_be_bytes().map(usize::from),
+                                )?;
                                 event.t = (init.t as i64 + t_residual) as AbsoluteT;
                             } else {
                                 let t_residual = t_residual as TResidual;
-                                for byte in t_residual.to_be_bytes().iter() {
-                                    encoder.encode(Some(&(*byte as usize))).unwrap();
-                                }
+                                encoder.write(
+                                    Field::Time,
+                                    t_residual.to_be_bytes().map(usize::from),
+                                )?;
                                 // Shift it back for the event, so we base our next prediction on the reconstructed value!
                                 // if bitshift_amt != 0 {
                                 event.t = (init.t as i64
@@ -408,21 +396,17 @@ impl ComponentCompression for EventCube {
                     } else {
                         // Else there's no event for this pixel. Encode a NO_EVENT symbol.
                         let tmp = (DRESIDUAL_NO_EVENT + D_RESIDUAL_OFFSET) as usize;
-                        encoder.encode(Some(&tmp)).unwrap();
-                        // for byte in (DRESIDUAL_NO_EVENT).to_be_bytes().iter() {
-                        //     encoder.encode(Some(&(*byte as usize)), stream).unwrap();
-                        // }
+                        encoder.write(Field::Decimation, [tmp])?;
                     }
-                })
-            })
+                }
+            }
         }
         Ok(())
     }
 
     fn compress_inter(
         &mut self,
-        encoder: &mut Encoder<'_, FacadeModel, BitWriter<Vec<u8>, BigEndian>>,
-        contexts: &Contexts,
+        encoder: &mut EventWriter<'_>,
         c_thresh_max: Option<u8>,
     ) -> Result<(), CodecError> {
         if self.skip_cube {
@@ -430,8 +414,8 @@ impl ComponentCompression for EventCube {
         }
         let c_thresh_max = c_thresh_max.unwrap_or(7);
         for c in 0..self.num_channels {
-            self.raw_event_lists[c].iter_mut().for_each(|row| {
-                row.iter_mut().for_each(|pixel| {
+            for row in &mut self.raw_event_lists[c] {
+                for pixel in row {
                     if !pixel.is_empty() {
                         let mut idx = 1;
                         let mut last_delta_t: DeltaT = 0;
@@ -444,9 +428,10 @@ impl ComponentCompression for EventCube {
                                 // Get the D residual
                                 let d_residual = event.d as DResidual - prev_event.d as DResidual;
                                 // Write the D residual (relative to the start_d for the first event)
-                                for byte in d_residual.to_be_bytes().iter() {
-                                    encoder.encode(Some(&(*byte as usize))).unwrap();
-                                }
+                                encoder.write(
+                                    Field::Decimation,
+                                    d_residual.to_be_bytes().map(usize::from),
+                                )?;
 
                                 let t_prediction = generate_t_prediction(
                                     idx,
@@ -460,30 +445,34 @@ impl ComponentCompression for EventCube {
 
                                 // encoder.model.set_context(contexts.dtref_context);
                                 let t_residual_i64 = event.t as i64 - t_prediction as i64;
-                                let (bitshift_amt, t_residual) = contexts.residual_to_bitshift2(
-                                    t_prediction as i64,
-                                    t_residual_i64,
-                                    event,
-                                    &prev_event,
-                                    self.dt_ref,
-                                    c_thresh_max as f64,
-                                );
+                                let (bitshift_amt, t_residual) =
+                                    encoder.contexts.residual_to_bitshift2(
+                                        t_prediction as i64,
+                                        t_residual_i64,
+                                        event,
+                                        &prev_event,
+                                        self.dt_ref,
+                                        c_thresh_max as f64,
+                                    );
 
-                                for byte in bitshift_amt.to_be_bytes().iter() {
-                                    encoder.encode(Some(&(*byte as usize))).unwrap();
-                                }
+                                encoder.write(
+                                    Field::Shift,
+                                    bitshift_amt.to_be_bytes().map(usize::from),
+                                )?;
 
                                 if bitshift_amt == BITSHIFT_ENCODE_FULL {
-                                    for byte in t_residual.to_be_bytes().iter() {
-                                        encoder.encode(Some(&(*byte as usize))).unwrap();
-                                    }
+                                    encoder.write(
+                                        Field::Time,
+                                        t_residual.to_be_bytes().map(usize::from),
+                                    )?;
                                     event.t = (t_prediction as i64 + t_residual) as AbsoluteT;
                                     // debug_assert!(event.t < 5000000);
                                 } else {
                                     let t_residual = t_residual as TResidual;
-                                    for byte in t_residual.to_be_bytes().iter() {
-                                        encoder.encode(Some(&(*byte as usize))).unwrap();
-                                    }
+                                    encoder.write(
+                                        Field::Time,
+                                        t_residual.to_be_bytes().map(usize::from),
+                                    )?;
                                     // Shift it back for the event, so we base our next prediction on the reconstructed value!
                                     // if bitshift_amt != 0 {
                                     event.t = (t_prediction as i64
@@ -497,27 +486,23 @@ impl ComponentCompression for EventCube {
                                 last_delta_t = (event.t - prev_event.t) as DeltaT;
                             } else {
                                 // Else there's no other event for this pixel. Encode a NO_EVENT symbol.
-                                for byte in (DRESIDUAL_NO_EVENT).to_be_bytes().iter() {
-                                    encoder.encode(Some(&(*byte as usize))).unwrap();
-                                }
+                                encoder.write(
+                                    Field::Decimation,
+                                    (DRESIDUAL_NO_EVENT).to_be_bytes().map(usize::from),
+                                )?;
 
                                 break;
                             }
                             idx += 1;
                         }
                     }
-                })
-            })
+                }
+            }
         }
         Ok(())
     }
 
-    fn decompress_intra(
-        &mut self,
-        decoder: &mut Decoder<FacadeModel, BitReader<Cursor<Vec<u8>>, BigEndian>>,
-        _contexts: &Contexts,
-        start_t: AbsoluteT,
-    ) {
+    fn decompress_intra(&mut self, decoder: &mut EventReader, start_t: AbsoluteT) {
         let mut bitshift_buffer = [0u8; 1];
         let mut t_residual_buffer = [0u8; size_of::<TResidual>()];
         let mut t_residual_full_buffer = [0u8; size_of::<i64>()];
@@ -528,7 +513,7 @@ impl ComponentCompression for EventCube {
                 for x in 0..BLOCK_SIZE {
                     let pixel = &mut self.raw_event_lists[c][y][x];
 
-                    let tmp = decoder.decode().unwrap().unwrap();
+                    let tmp = decoder.read(Field::Decimation);
                     let d_residual = tmp as i16 - D_RESIDUAL_OFFSET;
 
                     if d_residual == DRESIDUAL_SKIP_CUBE {
@@ -555,18 +540,18 @@ impl ComponentCompression for EventCube {
                             // let dtref_residual = DResidual::from_be_bytes(dtref_residual_buffer);
 
                             for byte in bitshift_buffer.iter_mut() {
-                                *byte = decoder.decode().unwrap().unwrap() as u8;
+                                *byte = decoder.read(Field::Shift) as u8;
                             }
                             let bitshift_amt = bitshift_buffer[0];
 
                             let t_residual = if bitshift_amt == BITSHIFT_ENCODE_FULL {
                                 for byte in t_residual_full_buffer.iter_mut() {
-                                    *byte = decoder.decode().unwrap().unwrap() as u8;
+                                    *byte = decoder.read(Field::Time) as u8;
                                 }
                                 i64::from_be_bytes(t_residual_full_buffer)
                             } else {
                                 for byte in t_residual_buffer.iter_mut() {
-                                    *byte = decoder.decode().unwrap().unwrap() as u8;
+                                    *byte = decoder.read(Field::Time) as u8;
                                 }
                                 let t_residual = TResidual::from_be_bytes(t_residual_buffer) as i64;
                                 (t_residual) << bitshift_amt as i64
@@ -588,11 +573,7 @@ impl ComponentCompression for EventCube {
         }
     }
 
-    fn decompress_inter(
-        &mut self,
-        decoder: &mut Decoder<FacadeModel, BitReader<Cursor<Vec<u8>>, BigEndian>>,
-        _contexts: &Contexts,
-    ) {
+    fn decompress_inter(&mut self, decoder: &mut EventReader) {
         if self.skip_cube {
             return;
         }
@@ -610,7 +591,7 @@ impl ComponentCompression for EventCube {
                         let mut last_delta_t = 0;
                         loop {
                             for byte in d_residual_buffer.iter_mut() {
-                                *byte = decoder.decode().unwrap().unwrap() as u8;
+                                *byte = decoder.read(Field::Decimation) as u8;
                             }
                             let d_residual = DResidual::from_be_bytes(d_residual_buffer);
 
@@ -633,18 +614,18 @@ impl ComponentCompression for EventCube {
                             );
 
                             for byte in bitshift_buffer.iter_mut() {
-                                *byte = decoder.decode().unwrap().unwrap() as u8;
+                                *byte = decoder.read(Field::Shift) as u8;
                             }
                             let bitshift_amt = bitshift_buffer[0];
 
                             let t_residual = if bitshift_amt == BITSHIFT_ENCODE_FULL {
                                 for byte in t_residual_full_buffer.iter_mut() {
-                                    *byte = decoder.decode().unwrap().unwrap() as u8;
+                                    *byte = decoder.read(Field::Time) as u8;
                                 }
                                 i64::from_be_bytes(t_residual_full_buffer)
                             } else {
                                 for byte in t_residual_buffer.iter_mut() {
-                                    *byte = decoder.decode().unwrap().unwrap() as u8;
+                                    *byte = decoder.read(Field::Time) as u8;
                                 }
                                 let t_residual = TResidual::from_be_bytes(t_residual_buffer) as i64;
                                 (t_residual) << bitshift_amt as i64
@@ -672,11 +653,11 @@ impl ComponentCompression for EventCube {
 
 #[cfg(test)]
 mod compression_tests {
-    use crate::codec::compressed::fenwick::facade::FacadeModel;
+    use crate::codec::compressed::fenwick::facade::{EventReader, EventWriter};
     use crate::codec::compressed::source_model::event_structure::event_cube::EventCube;
     use crate::codec::compressed::source_model::{ComponentCompression, HandleEvent};
     use crate::{Coord, Event};
-    use arithmetic_coding::{Decoder, Encoder};
+
     use bitstream_io::{BigEndian, BitReader, BitWrite, BitWriter};
     use rand::prelude::StdRng;
     use rand::{Rng, SeedableRng};
@@ -704,32 +685,19 @@ mod compression_tests {
         let bufwriter = Vec::new();
         let mut stream = BitWriter::endian(bufwriter, BigEndian);
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, &mut stream);
+        let mut encoder = EventWriter::writer(&mut stream, 255);
 
-        cube.compress_intra(&mut encoder, &contexts, None)?;
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
+        cube.compress_intra(&mut encoder, None)?;
+        encoder.finish()?;
         stream.byte_align().unwrap();
         stream.flush().unwrap();
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
         let stream = BitReader::endian(Cursor::new(stream.into_writer()), BigEndian);
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, 255);
 
         let mut cube2 = cube.clone();
 
-        cube2.decompress_intra(&mut decoder, &contexts, 255);
+        cube2.decompress_intra(&mut decoder, 255);
 
         for c in 0..3 {
             for y in 0..16 {
@@ -796,39 +764,20 @@ mod compression_tests {
         let bufwriter = Vec::new();
         let mut stream = BitWriter::endian(bufwriter, BigEndian);
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, &mut stream);
+        let mut encoder = EventWriter::writer(&mut stream, 255);
 
-        cube.compress_intra(&mut encoder, &contexts, Some(0))?;
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
-        cube.compress_inter(&mut encoder, &contexts, Some(0))?;
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
+        cube.compress_intra(&mut encoder, Some(0))?;
+        cube.compress_inter(&mut encoder, Some(0))?;
+        encoder.finish()?;
         stream.byte_align().unwrap();
         stream.flush().unwrap();
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
         let stream = BitReader::endian(Cursor::new(stream.into_writer()), BigEndian);
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, 255);
 
         let mut cube2 = cube.clone();
-        cube2.decompress_intra(&mut decoder, &contexts, 255);
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_inter();
-        let mut decoder = Decoder::with_state(state, source_model);
-        cube2.decompress_inter(&mut decoder, &contexts);
+        cube2.decompress_intra(&mut decoder, 255);
+        cube2.decompress_inter(&mut decoder);
 
         for c in 0..3 {
             for y in 0..16 {
@@ -862,39 +811,20 @@ mod compression_tests {
         let bufwriter = Vec::new();
         let mut stream = BitWriter::endian(bufwriter, BigEndian);
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, &mut stream);
+        let mut encoder = EventWriter::writer(&mut stream, 255);
 
-        cube.compress_intra(&mut encoder, &contexts, Some(0))?;
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
-        cube.compress_inter(&mut encoder, &contexts, Some(0))?;
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
+        cube.compress_intra(&mut encoder, Some(0))?;
+        cube.compress_inter(&mut encoder, Some(0))?;
+        encoder.finish()?;
         stream.byte_align().unwrap();
         stream.flush().unwrap();
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
         let stream = BitReader::endian(Cursor::new(stream.into_writer()), BigEndian);
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, 255);
 
         let mut cube2 = cube.clone();
-        cube2.decompress_intra(&mut decoder, &contexts, 255);
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_inter();
-        let mut decoder = Decoder::with_state(state, source_model);
-        cube2.decompress_inter(&mut decoder, &contexts);
+        cube2.decompress_intra(&mut decoder, 255);
+        cube2.decompress_inter(&mut decoder);
 
         for c in 0..3 {
             for y in 0..16 {
@@ -946,39 +876,20 @@ mod compression_tests {
         let bufwriter = Vec::new();
         let mut stream = BitWriter::endian(bufwriter, BigEndian);
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, &mut stream);
+        let mut encoder = EventWriter::writer(&mut stream, 255);
 
-        cube.compress_intra(&mut encoder, &contexts, Some(0))?;
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
-        cube.compress_inter(&mut encoder, &contexts, Some(0))?;
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
+        cube.compress_intra(&mut encoder, Some(0))?;
+        cube.compress_inter(&mut encoder, Some(0))?;
+        encoder.finish()?;
         stream.byte_align().unwrap();
         stream.flush().unwrap();
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
         let stream = BitReader::endian(Cursor::new(stream.into_writer()), BigEndian);
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, 255);
 
         let mut cube2 = cube.clone();
-        cube2.decompress_intra(&mut decoder, &contexts, 255000);
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_inter();
-        let mut decoder = Decoder::with_state(state, source_model);
-        cube2.decompress_inter(&mut decoder, &contexts);
+        cube2.decompress_intra(&mut decoder, 255000);
+        cube2.decompress_inter(&mut decoder);
 
         // Note that these may NOT be the original values we ingested, due to the bit shifting!
         assert_eq!(
@@ -1029,39 +940,20 @@ mod compression_tests {
         let bufwriter = Vec::new();
         let mut stream = BitWriter::endian(bufwriter, BigEndian);
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, &mut stream);
+        let mut encoder = EventWriter::writer(&mut stream, 255);
 
-        cube.compress_intra(&mut encoder, &contexts, Some(0))?;
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
-        cube.compress_inter(&mut encoder, &contexts, Some(0))?;
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
+        cube.compress_intra(&mut encoder, Some(0))?;
+        cube.compress_inter(&mut encoder, Some(0))?;
+        encoder.finish()?;
         stream.byte_align().unwrap();
         stream.flush().unwrap();
 
-        let mut source_model = FacadeModel::new(255, 1 << 30);
-        source_model.begin_intra();
-        let contexts = source_model.contexts().clone();
         let stream = BitReader::endian(Cursor::new(stream.into_writer()), BigEndian);
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, 255);
 
         let mut cube2 = cube.clone();
-        cube2.decompress_intra(&mut decoder, &contexts, 255000);
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_inter();
-        let mut decoder = Decoder::with_state(state, source_model);
-        cube2.decompress_inter(&mut decoder, &contexts);
+        cube2.decompress_intra(&mut decoder, 255000);
+        cube2.decompress_inter(&mut decoder);
 
         // Note that these may NOT be the original values we ingested, due to the bit shifting!
         assert_eq!(

@@ -1,10 +1,6 @@
-use crate::codec::compressed::fenwick::facade::FacadeModel;
-use crate::codec::compressed::source_model::cabac_contexts::Contexts;
+use crate::codec::compressed::fenwick::facade::{EventReader, EventWriter};
 use crate::codec::CodecError;
 use crate::{AbsoluteT, Event};
-use arithmetic_coding::{Decoder, Encoder};
-use bitstream_io::{BigEndian, BitReader, BitWriter};
-use std::io::Cursor;
 
 pub trait HandleEvent {
     fn ingest_event(&mut self, event: Event) -> bool;
@@ -18,25 +14,14 @@ pub trait HandleEvent {
 trait ComponentCompression {
     fn compress_intra(
         &mut self,
-        encoder: &mut Encoder<'_, FacadeModel, BitWriter<Vec<u8>, BigEndian>>,
-        contexts: &Contexts,
+        encoder: &mut EventWriter<'_>,
         threshold_option: Option<u8>,
     ) -> Result<(), CodecError>;
-    fn decompress_intra(
-        &mut self,
-        decoder: &mut Decoder<FacadeModel, BitReader<Cursor<Vec<u8>>, BigEndian>>,
-        contexts: &Contexts,
-        start_t: AbsoluteT,
-    );
-    fn decompress_inter(
-        &mut self,
-        decoder: &mut Decoder<FacadeModel, BitReader<Cursor<Vec<u8>>, BigEndian>>,
-        contexts: &Contexts,
-    );
+    fn decompress_intra(&mut self, decoder: &mut EventReader, start_t: AbsoluteT);
+    fn decompress_inter(&mut self, decoder: &mut EventReader);
     fn compress_inter(
         &mut self,
-        encoder: &mut Encoder<'_, FacadeModel, BitWriter<Vec<u8>, BigEndian>>,
-        contexts: &Contexts,
+        encoder: &mut EventWriter<'_>,
         c_thresh_max: Option<u8>,
     ) -> Result<(), CodecError>;
 }
