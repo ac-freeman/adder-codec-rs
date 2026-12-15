@@ -67,7 +67,7 @@ impl<S> Fields<S> {
 impl<'a> EventWriter<'a> {
     pub(crate) fn writer(output: &'a mut BitWriter<Vec<u8>, BigEndian>, dt_ref: DeltaT) -> Self {
         Self::new(
-            encoder::Stream::new(PRECISION, output).expect("valid precision"),
+            encoder::Stream::new(output, PRECISION).expect("valid precision"),
             dt_ref,
         )
     }
@@ -103,7 +103,7 @@ impl<'a> EventWriter<'a> {
 impl EventReader {
     pub(crate) fn reader(input: BitReader<Cursor<Vec<u8>>, BigEndian>, dt_ref: DeltaT) -> Self {
         Self::new(
-            decoder::Stream::new(PRECISION, input).expect("valid precision"),
+            decoder::Stream::new(input, PRECISION).expect("valid precision"),
             dt_ref,
         )
     }

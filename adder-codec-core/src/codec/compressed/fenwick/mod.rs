@@ -1,2 +1,2 @@
 pub mod facade;
-pub use arithmetic_coding::fenwick::ValueError;
+pub use arithmetic_coding::fenwick::InvalidSymbol;
