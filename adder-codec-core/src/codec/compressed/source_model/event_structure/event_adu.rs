@@ -1,10 +1,10 @@
-use crate::codec::compressed::fenwick::facade::FacadeModel;
+use crate::codec::compressed::fenwick::facade::{EventReader, EventWriter, Field};
 use crate::codec::compressed::source_model::event_structure::event_cube::EventCube;
 use crate::codec::compressed::source_model::event_structure::BLOCK_SIZE;
 use crate::codec::compressed::source_model::{ComponentCompression, HandleEvent};
 use crate::codec::CodecError;
 use crate::{AbsoluteT, DeltaT, Event, PlaneSize};
-use arithmetic_coding::{Decoder, Encoder};
+
 use bitstream_io::{BigEndian, BitReader, BitWrite, BitWriter};
 use ndarray::Array2;
 use nestify::nest;
@@ -84,45 +84,24 @@ impl EventAdu {
         stream: &mut BitWriter<Vec<u8>, BigEndian>,
         c_thresh_max: u8,
     ) -> Result<(), CodecError> {
-        // Create a new source model instance
-        let source_model = FacadeModel::new(self.dt_ref, 1 << 30);
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, stream);
+        let mut encoder = EventWriter::writer(&mut *stream, self.dt_ref);
 
         // Write out the starting timestamp of the Adu
-        for byte in self.start_t.to_be_bytes().iter() {
-            encoder.encode(Some(&(*byte as usize))).unwrap();
-        }
-
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_intra();
-        let mut encoder = Encoder::with_state(state, source_model);
+        encoder.write(Field::Time, self.start_t.to_be_bytes().map(usize::from))?;
 
         for cube in self.event_cubes.iter_mut() {
             debug_assert_eq!(cube.start_t, self.start_t);
-            cube.compress_intra(&mut encoder, &contexts, Some(c_thresh_max))?;
+            cube.compress_intra(&mut encoder, Some(c_thresh_max))?;
         }
-
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
 
         for cube in self.event_cubes.iter_mut() {
             debug_assert_eq!(cube.start_t, self.start_t);
-            cube.compress_inter(&mut encoder, &contexts, Some(c_thresh_max))?;
+            cube.compress_inter(&mut encoder, Some(c_thresh_max))?;
         }
 
-        // Flush the encoder
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
-        stream.byte_align().unwrap();
-        stream.flush().unwrap();
+        encoder.finish()?;
+        stream.byte_align()?;
+        stream.flush()?;
 
         self.clear_compression();
 
@@ -134,29 +113,19 @@ impl EventAdu {
 
         // let mut adu = Self::new(plane, start_t, dt_ref, num_intervals);
 
-        // Create a new source model instance
-        let source_model = FacadeModel::new(self.dt_ref, 1 << 30);
-        let contexts = source_model.contexts().clone();
-        let mut decoder = Decoder::new(source_model, stream);
+        let mut decoder = EventReader::reader(stream, self.dt_ref);
 
         // Read the starting timestamp of the Adu
         let mut start_t = [0u8; size_of::<AbsoluteT>()];
 
         for byte in start_t.iter_mut() {
-            *byte = decoder.decode().unwrap().unwrap() as u8;
+            *byte = decoder.read(Field::Time) as u8;
         }
-
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_intra();
-        let mut decoder = Decoder::with_state(state, source_model);
 
         for block_idx_y in 0..self.event_cubes.nrows() {
             for block_idx_x in 0..self.event_cubes.ncols() {
-                self.event_cubes[[block_idx_y, block_idx_x]].decompress_intra(
-                    &mut decoder,
-                    &contexts,
-                    self.start_t,
-                );
+                self.event_cubes[[block_idx_y, block_idx_x]]
+                    .decompress_intra(&mut decoder, self.start_t);
                 debug_assert_eq!(
                     self.event_cubes[[block_idx_y, block_idx_x]].start_t,
                     self.start_t
@@ -164,14 +133,9 @@ impl EventAdu {
             }
         }
 
-        let (mut source_model, state) = decoder.into_inner();
-        source_model.begin_inter();
-        let mut decoder = Decoder::with_state(state, source_model);
-
         for block_idx_y in 0..self.event_cubes.nrows() {
             for block_idx_x in 0..self.event_cubes.ncols() {
-                self.event_cubes[[block_idx_y, block_idx_x]]
-                    .decompress_inter(&mut decoder, &contexts);
+                self.event_cubes[[block_idx_y, block_idx_x]].decompress_inter(&mut decoder);
                 debug_assert_eq!(
                     self.event_cubes[[block_idx_y, block_idx_x]].start_t,
                     self.start_t
@@ -256,12 +220,12 @@ impl HandleEvent for EventAdu {
 
 #[cfg(test)]
 mod tests {
-    use crate::codec::compressed::fenwick::facade::FacadeModel;
+    use crate::codec::compressed::fenwick::facade::{EventWriter, Field};
     use crate::codec::compressed::source_model::event_structure::event_adu::EventAdu;
     use crate::codec::compressed::source_model::{ComponentCompression, HandleEvent};
     use crate::codec::CodecError;
     use crate::{Coord, Event, PlaneSize};
-    use arithmetic_coding::Encoder;
+
     use bitstream_io::{BigEndian, BitReader, BitWrite, BitWriter};
     use std::cmp::min;
     use std::io::Cursor;
@@ -361,45 +325,24 @@ mod tests {
         stream: &mut BitWriter<Vec<u8>, BigEndian>,
         c_thresh_max: u8,
     ) -> Result<(), CodecError> {
-        // Create a new source model instance
-        let source_model = FacadeModel::new(adu.dt_ref, 1 << 30);
-        let contexts = source_model.contexts().clone();
-        let mut encoder = Encoder::new(source_model, stream);
+        let mut encoder = EventWriter::writer(&mut *stream, adu.dt_ref);
 
         // Write out the starting timestamp of the Adu
-        for byte in adu.start_t.to_be_bytes().iter() {
-            encoder.encode(Some(&(*byte as usize))).unwrap();
-        }
-
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_intra();
-        let mut encoder = Encoder::with_state(state, source_model);
+        encoder.write(Field::Time, adu.start_t.to_be_bytes().map(usize::from))?;
 
         for cube in adu.event_cubes.iter_mut() {
             debug_assert_eq!(cube.start_t, adu.start_t);
-            cube.compress_intra(&mut encoder, &contexts, Some(c_thresh_max))?;
+            cube.compress_intra(&mut encoder, Some(c_thresh_max))?;
         }
-
-        let (mut source_model, state) = encoder.into_inner();
-        source_model.begin_inter();
-        let mut encoder = Encoder::with_state(state, source_model);
 
         for cube in adu.event_cubes.iter_mut() {
             debug_assert_eq!(cube.start_t, adu.start_t);
-            cube.compress_inter(&mut encoder, &contexts, Some(c_thresh_max))?;
+            cube.compress_inter(&mut encoder, Some(c_thresh_max))?;
         }
 
-        // Flush the encoder
-        {
-            let (mut source_model, state) = encoder.into_inner();
-            source_model.begin_eof();
-            let mut encoder = Encoder::with_state(state, source_model);
-            encoder.encode(None).unwrap();
-            encoder.flush().unwrap();
-            let (_model, _state) = encoder.into_inner();
-        }
-        stream.byte_align().unwrap();
-        stream.flush().unwrap();
+        encoder.finish()?;
+        stream.byte_align()?;
+        stream.flush()?;
 
         Ok(())
     }
@@ -475,6 +418,89 @@ mod tests {
         dbg!(pixel_count * 9);
         assert!(encoded_data.len() < pixel_count * 9);
 
+        Ok(())
+    }
+
+    // A fresh decoder checks every pixel, including empty and padded slots.
+    #[test]
+    fn round_trip_padded_event_grids() -> Result<(), Box<dyn std::error::Error>> {
+        for (width, height) in [(1, 1), (16, 16), (17, 16), (31, 33), (48, 32), (33, 17)] {
+            for channels in [1, 3] {
+                let plane = PlaneSize::new(width, height, channels)?;
+                for mode in 0..8u32 {
+                    let start = 0x01020304 + mode;
+                    let mut input = EventAdu::new(plane, start, 255, 64);
+                    for y in 0..height {
+                        for x in 0..width {
+                            for c in 0..channels {
+                                let i = (u32::from(y) * u32::from(width) + u32::from(x))
+                                    * u32::from(channels)
+                                    + u32::from(c);
+                                let count = match mode {
+                                    0 => 0,
+                                    1 => u32::from(i == 0),
+                                    2 => {
+                                        if x + 1 == width && y + 1 == height && c + 1 == channels {
+                                            3
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    3 => 1,
+                                    4 => {
+                                        if i % 17 == 0 {
+                                            2
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    5 => {
+                                        if (x / 16 + y / 16) % 2 == 0 {
+                                            3
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                    6 => (i * 73 + 13) % 5,
+                                    _ => 3,
+                                };
+                                for j in 0..count {
+                                    input.ingest_event(Event {
+                                        coord: Coord {
+                                            x,
+                                            y,
+                                            c: (channels > 1).then_some(c),
+                                        },
+                                        t: start
+                                            + 1
+                                            + i % 241
+                                            + j * if mode == 7 { 4001 } else { 63 },
+                                        d: (4 + (i + j) % 5) as u8,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let mut writer = BitWriter::endian(Vec::new(), BigEndian);
+                    input.clone().compress(&mut writer, 0)?;
+                    let bytes = writer.into_writer();
+                    let mut output = EventAdu::new(plane, start, 255, 64);
+                    output.decompress(BitReader::endian(Cursor::new(bytes), BigEndian));
+                    for (a, b) in input.event_cubes.iter().zip(output.event_cubes.iter()) {
+                        for (block, other) in a.raw_event_lists.iter().zip(&b.raw_event_lists) {
+                            for (row, decoded) in block.iter().zip(other) {
+                                for (pixel, result) in row.iter().zip(decoded) {
+                                    assert_eq!(
+                                        pixel, result,
+                                        "{width}x{height}x{channels}, mode {mode}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

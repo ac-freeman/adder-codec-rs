@@ -245,7 +245,7 @@ pub enum CodecError {
     // BlockError(#[from] crate::codec::compressed::blocks::block::BlockError),
     #[cfg(feature = "compression")]
     #[error("Arithmetic coding error: {0:?}")]
-    ArithmeticCodingError(arithmetic_coding::Error<crate::codec::compressed::fenwick::ValueError>),
+    ArithmeticCodingError(arithmetic_coding::Error<crate::codec::compressed::fenwick::InvalidSymbol>),
 
     /// Vision application error
     #[error("Vision application error")]
@@ -256,8 +256,8 @@ pub enum CodecError {
 }
 
 #[cfg(feature = "compression")]
-impl From<arithmetic_coding::Error<crate::codec::compressed::fenwick::ValueError>> for CodecError {
-    fn from(err: arithmetic_coding::Error<crate::codec::compressed::fenwick::ValueError>) -> Self {
+impl From<arithmetic_coding::Error<crate::codec::compressed::fenwick::InvalidSymbol>> for CodecError {
+    fn from(err: arithmetic_coding::Error<crate::codec::compressed::fenwick::InvalidSymbol>) -> Self {
         Self::ArithmeticCodingError(err)
     }
 }

@@ -1,21 +1,8 @@
-use crate::codec::compressed::fenwick::context_switching::FenwickModel;
-use crate::codec::compressed::fenwick::Weights;
 use crate::{AbsoluteT, DeltaT, EventCoordless, Intensity, D, D_SHIFT};
 
 #[derive(Clone, Debug)]
 pub struct Contexts {
-    /// Decimation factor residuals context
-    pub(crate) d_context: usize,
-
-    /// Timestamp residuals context
-    pub(crate) t_context: usize,
-
-    t_residual_max: i64,
-
-    /// EOF context
-    pub(crate) eof_context: usize,
-
-    pub(crate) bitshift_context: usize,
+    pub(crate) t_residual_max: i64,
 }
 
 pub const D_RESIDUAL_OFFSET: i16 = 255;
@@ -23,27 +10,6 @@ pub const D_RESIDUAL_OFFSET: i16 = 255;
 pub const BITSHIFT_ENCODE_FULL: u8 = 15;
 
 impl Contexts {
-    pub fn new(source_model: &mut FenwickModel, dt_ref: DeltaT) -> Self {
-        let d_context = source_model.push_context_with_weights(d_residual_default_weights());
-
-        // TODO: Configure this based on the delta_t_max parameter!!
-        let t_weights = t_residual_default_weights(dt_ref);
-        let t_residual_max = (t_weights.len() as i64 - 2) / 2;
-        let t_context = source_model.push_context_with_weights(t_weights);
-
-        let eof_context = source_model.push_context_with_weights(Weights::new_with_counts(1, &[1]));
-        let bitshift_context =
-            source_model.push_context_with_weights(Weights::new_with_counts(16, &[1; 16]));
-
-        Self {
-            d_context,
-            t_context,
-            t_residual_max,
-            eof_context,
-            bitshift_context,
-        }
-    }
-
     /// Find out how much we need to bitshift the t_residual to fit within the range of the model
     pub(crate) fn residual_to_bitshift(&self, t_residual_i64: i64) -> (u8, i64) {
         if t_residual_i64.abs() < self.t_residual_max {
@@ -134,7 +100,7 @@ impl Contexts {
     }
 }
 
-pub fn t_residual_default_weights(_dt_ref: DeltaT) -> Weights {
+pub fn t_residual_default_weights(_dt_ref: DeltaT) -> Vec<u64> {
     // t residuals can fit within i16
 
     // After we've indexed into the correct interval, our timestamp residual can span [-dt_ref, dt_ref]
@@ -155,10 +121,10 @@ pub fn t_residual_default_weights(_dt_ref: DeltaT) -> Weights {
         *item = 10;
     }
 
-    Weights::new_with_counts(counts.len(), &counts)
+    counts
 }
 
-// pub fn dtref_residual_default_weights(dt_ref: DeltaT, dt_max: DeltaT) -> Weights {
+// pub fn dtref_residual_default_weights(dt_ref: DeltaT, dt_max: DeltaT) -> Vec<u64> {
 //     // dtref residuals can fit within i16
 //
 //     // We have dt_max/dt_ref count of intervals per adu
@@ -172,10 +138,10 @@ pub fn t_residual_default_weights(_dt_ref: DeltaT) -> Weights {
 //     let len = counts.len();
 //     counts[len / 2] = 10;
 //
-//     Weights::new_with_counts(counts.len(), &counts)
+//     counts
 // }
 
-pub fn d_residual_default_weights() -> Weights {
+pub fn d_residual_default_weights() -> Vec<u64> {
     // d residuals can fit within i16
 
     // DResidual_NO_EVENT =  256
@@ -220,7 +186,7 @@ pub fn d_residual_default_weights() -> Weights {
         idx += 1;
     }
 
-    Weights::new_with_counts(counts.len(), &Vec::from(counts))
+    counts.to_vec()
 }
 
 // EOF handling is done by the facade model and top-level encoder flow.
